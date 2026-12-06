@@ -1,0 +1,16 @@
+# 构建产物
+*.exe
+dist/
+
+# 运行期数据（命令留痕 / 设备注册表），不进版本库
+data/
+
+# 测试临时输出
+test/tmp/
+*.test
+
+# 生成的拓扑与导出文件（testdata 下的样本除外）
+*.topo
+!testdata/*.topo
+*.csv
+!testdata/*.csv
