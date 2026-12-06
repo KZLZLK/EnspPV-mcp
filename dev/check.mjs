@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const GO = process.env.ENSPPV_GO || 'D:/Ai area/.tools/go/bin/go.exe';
 const TMP = path.join('D:/Ai area/.tools/tmp');
+fs.mkdirSync(TMP, { recursive: true });
 
 const env = {
   ...process.env,
