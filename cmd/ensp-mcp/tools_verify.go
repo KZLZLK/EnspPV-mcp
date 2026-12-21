@@ -11,12 +11,12 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/mcp"
-	"github.com/YZKZK01/EnspPV-mcp/internal/tasks"
-	"github.com/YZKZK01/EnspPV-mcp/internal/topo"
-	"github.com/YZKZK01/EnspPV-mcp/internal/trace"
-	"github.com/YZKZK01/EnspPV-mcp/internal/verify"
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/mcp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/tasks"
+	"github.com/KZLZLK/EnspPV-mcp/internal/topo"
+	"github.com/KZLZLK/EnspPV-mcp/internal/trace"
+	"github.com/KZLZLK/EnspPV-mcp/internal/verify"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 // registerVerifyTools 注册验收类工具：lab_verify / trace_report / config_draft / lab_template。

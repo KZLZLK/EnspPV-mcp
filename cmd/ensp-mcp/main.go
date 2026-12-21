@@ -21,11 +21,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/mcp"
-	"github.com/YZKZK01/EnspPV-mcp/internal/registry"
-	"github.com/YZKZK01/EnspPV-mcp/internal/safefile"
-	"github.com/YZKZK01/EnspPV-mcp/internal/trace"
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/mcp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/registry"
+	"github.com/KZLZLK/EnspPV-mcp/internal/safefile"
+	"github.com/KZLZLK/EnspPV-mcp/internal/trace"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 // 服务身份常量：MCP initialize 握手时回给客户端，--version 也会打印。

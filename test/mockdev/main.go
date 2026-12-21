@@ -16,7 +16,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 func main() {

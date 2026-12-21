@@ -12,12 +12,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/mcp"
-	"github.com/YZKZK01/EnspPV-mcp/internal/registry"
-	"github.com/YZKZK01/EnspPV-mcp/internal/safefile"
-	"github.com/YZKZK01/EnspPV-mcp/internal/topo"
-	"github.com/YZKZK01/EnspPV-mcp/internal/trace"
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/mcp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/registry"
+	"github.com/KZLZLK/EnspPV-mcp/internal/safefile"
+	"github.com/KZLZLK/EnspPV-mcp/internal/topo"
+	"github.com/KZLZLK/EnspPV-mcp/internal/trace"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 type rpcResp struct {

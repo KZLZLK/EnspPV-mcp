@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 func TestRunMixedResults(t *testing.T) {

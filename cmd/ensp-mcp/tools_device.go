@@ -19,13 +19,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/batch"
-	"github.com/YZKZK01/EnspPV-mcp/internal/envcheck"
-	"github.com/YZKZK01/EnspPV-mcp/internal/mcp"
-	"github.com/YZKZK01/EnspPV-mcp/internal/registry"
-	"github.com/YZKZK01/EnspPV-mcp/internal/topo"
-	"github.com/YZKZK01/EnspPV-mcp/internal/trace"
-	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/batch"
+	"github.com/KZLZLK/EnspPV-mcp/internal/envcheck"
+	"github.com/KZLZLK/EnspPV-mcp/internal/mcp"
+	"github.com/KZLZLK/EnspPV-mcp/internal/registry"
+	"github.com/KZLZLK/EnspPV-mcp/internal/topo"
+	"github.com/KZLZLK/EnspPV-mcp/internal/trace"
+	"github.com/KZLZLK/EnspPV-mcp/internal/vrp"
 )
 
 // registerDeviceTools 注册设备类工具：echo / env_report / device_scan / device_exec /

@@ -1,4 +1,4 @@
-module github.com/YZKZK01/EnspPV-mcp
+module github.com/KZLZLK/EnspPV-mcp
 
 go 1.27
 

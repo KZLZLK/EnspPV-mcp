@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/YZKZK01/EnspPV-mcp/internal/topo"
+	"github.com/KZLZLK/EnspPV-mcp/internal/topo"
 )
 
 // VLAN 生成 VLAN 与接入口配置草案。
