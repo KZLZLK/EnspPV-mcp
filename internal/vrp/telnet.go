@@ -1,3 +1,8 @@
+// 文件职责：telnet 协议底层工具。
+//
+//   - stripIAC：剥离 telnet 协商序列（IAC 命令），只保留业务数据；协商策略是一律拒绝；
+//   - gbkDecode：把设备回显的 GBK 字节解码成 UTF-8 文本（供 vrp.go 的 absorbGBK 调用）；
+//   - gbkEncode：把 UTF-8 文本编码成 GBK（仅测试用）。
 package vrp
 
 import (

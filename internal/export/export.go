@@ -1,4 +1,8 @@
 // Package export 把拓扑导出成 Mermaid 图与 CSV 表格（纯文本，不依赖外部程序）。
+// 文件职责：把解析后的拓扑导出成 Mermaid 流程图或 CSV 表格（纯文本，不依赖外部程序）。
+//
+//   - Mermaid：flowchart LR 图，节点标注设备名/型号/console 端口，连线标注两端接口名；
+//   - CSV：返回两份文本（设备表 + 连线表），都带 UTF-8 BOM，方便 Excel 直接打开不乱码。
 package export
 
 import (

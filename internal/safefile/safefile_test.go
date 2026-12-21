@@ -63,6 +63,50 @@ func TestWriteReadRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSymlinkEscape(t *testing.T) {
+	s := newSandbox(t)
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Windows 上创建符号链接可能需要管理员/开发者模式；没有权限就跳过。
+	linkDir := filepath.Join(s.Root(), "linkdir")
+	if err := os.Symlink(outsideDir, linkDir); err != nil {
+		t.Skipf("当前环境无法创建符号链接，跳过: %v", err)
+	}
+	if _, err := s.Resolve("linkdir/secret.txt"); !errors.Is(err, ErrOutside) {
+		t.Errorf("经目录链接指向工作目录外应判越界，实际: %v", err)
+	}
+	if _, err := s.ReadFile("linkdir/secret.txt"); !errors.Is(err, ErrOutside) {
+		t.Errorf("经目录链接读取应判越界，实际: %v", err)
+	}
+	if err := s.WriteFile("linkdir/new.txt", []byte("x"), true); !errors.Is(err, ErrOutside) {
+		t.Errorf("经目录链接写入应判越界，实际: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "new.txt")); err == nil {
+		t.Error("越界文件不应被创建")
+	}
+	// 悬空链接同样拒绝
+	dangling := filepath.Join(s.Root(), "dangling")
+	if err := os.Symlink(filepath.Join(outsideDir, "not-exist.txt"), dangling); err == nil {
+		if _, err := s.Resolve("dangling"); !errors.Is(err, ErrOutside) {
+			t.Errorf("悬空链接应判越界，实际: %v", err)
+		}
+	}
+	// 工作目录内部的链接应允许
+	insideFile := filepath.Join(s.Root(), "inside.txt")
+	if err := os.WriteFile(insideFile, []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkIn := filepath.Join(s.Root(), "inside-link.txt")
+	if err := os.Symlink(insideFile, linkIn); err == nil {
+		if b, err := s.ReadFile("inside-link.txt"); err != nil || string(b) != "ok" {
+			t.Errorf("工作目录内的链接应允许: %q %v", b, err)
+		}
+	}
+}
+
 func TestExists(t *testing.T) {
 	s := newSandbox(t)
 	if ok, err := s.Exists("none.txt"); err != nil || ok {

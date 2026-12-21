@@ -2,6 +2,22 @@
 //
 // 连接目标固定为 127.0.0.1:port —— host 不允许由调用方指定（安全设计：
 // 修复 soomkw 审计发现的"可控 telnet host"问题）。
+// 文件职责：vrp 包的核心实现 —— 华为 VRP 控制台（eNSP console 端口）的 telnet 会话。
+//
+// 阅读顺序建议：
+//  1. Connect/login      建立连接、处理认证/首次登录提问/残留分页，拿到提示符；
+//  2. Exec/exec          执行单条命令；exec 内部支持按需自动应答 [y/n] 确认框；
+//  3. PushConfigOpts     批量下发配置（先回用户视图 → 进系统视图 → 逐行执行）；
+//  4. Save/SaveWithRetry 保存配置（回用户视图、应答确认/文件名、busy 退避重试、dir flash: 校验）；
+//  5. untilPrompt/底层 IO 读取、IAC 处理、GBK 增量解码、分页翻页；
+//  6. Sniff              端口嗅探（发现阶段用，不登录只读回显）。
+//
+// 真机实测约定（改代码前必读 docs/开发指南.md 第 4 节）：
+//   - 行结束只发 CR（\r）：eNSP 控制台把 CR 和 LF 各算一次回车；
+//   - 设备回显是 GBK，且可能被 TCP 分片拆开（absorbGBK 做增量解码）；
+//   - 长输出会停在 "---- More ----"（AR 控制台不接受 screen-length 0），需自动发空格翻页；
+//   - 当前视图跨连接保留：新连接可能停在 [xxx] 系统/WLAN 子视图，操作前需 EnsureUserView；
+//   - 所有拨号目标硬编码 127.0.0.1，host 不接受外部参数（安全约束）。
 package vrp
 
 import (
@@ -32,10 +48,12 @@ type Options struct {
 
 // LineResult 是配置下发的单条结果。
 type LineResult struct {
-	Command string `json:"command"`
-	Output  string `json:"output"`
-	IsError bool   `json:"isError,omitempty"` // VRP 报错行（命令未生效）
-	Err     string `json:"err,omitempty"`     // 通信层错误（超时/断连/等待交互输入）
+	Command       string `json:"command"`
+	Output        string `json:"output"`
+	IsError       bool   `json:"isError,omitempty"`       // VRP 报错行（命令未生效）
+	Err           string `json:"err,omitempty"`           // 通信层错误（超时/断连/等待交互输入）
+	Confirmed     bool   `json:"confirmed,omitempty"`     // 该行触发了 [Y/N] 确认框并已自动答 y
+	ConfirmPrompt string `json:"confirmPrompt,omitempty"` // 自动应答过的确认框原文
 }
 
 // Session 是与一台设备的 console 会话。
@@ -52,10 +70,12 @@ type Session struct {
 var (
 	promptRe      = regexp.MustCompile(`^(<[^<>\r\n]+>|\[[^\]\r\n]+\])$`)
 	interactiveRe = regexp.MustCompile(`(?i)\[\s*(y/n|n/y|yes/no|y/n/c)\s*\]`)
-	usernameRe    = regexp.MustCompile(`(?im)^User ?name ?:`)
-	passwordRe    = regexp.MustCompile(`(?im)^(Pass ?word ?:|Enter password ?:)`)
-	newPassRe     = regexp.MustCompile(`(?im)^(Enter|Configure|Please)[^\r\n]*[Pp]assword ?:`)
-	authFailRe    = regexp.MustCompile(`(?i)(authentication fail|login invalid|认证失败|密码错误)`)
+	// 只有纯二选一的确认框（[y/n]、[n/y]、[yes/no]）才允许自动答 y；[y/n/c] 这类三选一不代答。
+	yesNoRe    = regexp.MustCompile(`(?i)\[\s*(y/n|n/y|yes/no)\s*\]`)
+	usernameRe = regexp.MustCompile(`(?im)^User ?name ?:`)
+	passwordRe = regexp.MustCompile(`(?im)^(Pass ?word ?:|Enter password ?:)`)
+	newPassRe  = regexp.MustCompile(`(?im)^(Enter|Configure|Please)[^\r\n]*[Pp]assword ?:`)
+	authFailRe = regexp.MustCompile(`(?i)(authentication fail|login invalid|认证失败|密码错误)`)
 	// "是否停止 Auto-Config"提问的行尾：[y/n] 或 [y/n]:。后面不能再有字符——
 	// 一旦出现 y/n 的回显，说明已经作答，不能重复应答。
 	autoConfigTailRe = regexp.MustCompile(`(?i)\[\s*y/n\s*\]\s*:?\s*$`)
@@ -67,7 +87,9 @@ var (
 	// VRP 报错行：VRP5 多为 "Error: ..."，CE(VRP8) 为 "% ..."；
 	// 部分版本不带前缀，但都带 "found at '^' position" 定位标记。
 	vrpErrorRe = regexp.MustCompile(`(?im)(^\s*(Error:|错误|%)|found at '\^' position)`)
-	confirmRe  = regexp.MustCompile(`(?im)(Are you sure|\[Y/N\]|确定)`)
+	confirmRe  = regexp.MustCompile(`(?im)(Are you sure|\[Y/N\]|\(y/n\)|确定)`)
+	// AC6605 的 save 可能先返回 System is busy，过一会儿才真正写入：只有明确收到这句话才重试。
+	busyRe     = regexp.MustCompile(`(?i)system is busy|execute this command after a while`)
 	filenameRe = regexp.MustCompile(`(?i)(file name|文件名|\*\.cfg)`)
 	saveOKRe   = regexp.MustCompile(`(?i)(saved successfully|save the configuration successfully|保存成功)`)
 )
@@ -125,11 +147,24 @@ func (s *Session) login() error {
 	nudged := false
 	passTries := 0
 	autoCfgTries := 0
+	moreTries := 0
 	for time.Now().Before(deadline) {
 		if err := s.readCycle(); err != nil {
 			return fmt.Errorf("登录阶段连接中断: %w（设备回显: %.200q）", err, oneLine(s.text))
 		}
 		clean := strings.ReplaceAll(s.text, "\r", "")
+		// 上一次长输出可能把设备留在 ---- More ---- 分页提示上（控制台状态跨连接保留）：
+		// 此时设备不会给提示符，直接发命令会被当成翻页按键。先发 q 退出分页再看提示符。
+		if pagingMarkRe.MatchString(lastLine(clean)) {
+			if moreTries >= 3 {
+				return errors.New("设备停在 ---- More ---- 分页提示上，自动清理未成功")
+			}
+			moreTries++
+			s.resetText()
+			_ = s.writeLine("q")
+			s.note("已清理设备残留的 ---- More ---- 分页提示")
+			continue
+		}
 		switch {
 		case asksAutoConfig(clean):
 			// 全新开机的 AR 路由器在给出命令行之前必问这一句，不停掉 Auto-Config 就无法配置；
@@ -182,7 +217,30 @@ func (s *Session) login() error {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	return fmt.Errorf("登录超时：未等到提示符（设备回显: %.200q）", oneLine(s.text))
+	msg := fmt.Sprintf("登录超时：未等到提示符（设备回显: %.200q）", oneLine(s.text))
+	if strings.Contains(oneLine(s.text), "#") {
+		msg += "；设备可能仍在启动（回显只有 # 之类），等图标变绿、提示符出现后再重试"
+	}
+	return errors.New(msg)
+}
+
+// EnsureUserView 确保会话处于用户视图（提示符 <...>）。
+// eNSP 控制台的当前视图跨连接保留：上次若停在系统视图或 WLAN 子视图（提示符以 [ 开头），
+// 直接发 system-view/save 会报 Unrecognized/Incomplete command，所以先逐级 return 回用户视图。
+func (s *Session) EnsureUserView() error {
+	for i := 0; i < 6; i++ {
+		p := strings.TrimSpace(s.prompt)
+		if p == "" {
+			return nil
+		}
+		if strings.HasPrefix(p, "<") && strings.HasSuffix(p, ">") {
+			return nil
+		}
+		if _, err := s.Exec("return"); err != nil {
+			return fmt.Errorf("无法回到用户视图：%v", err)
+		}
+	}
+	return fmt.Errorf("连续 return 后仍未回到用户视图（当前提示符 %q）", s.prompt)
 }
 
 // ---------- 命令执行 ----------
@@ -190,24 +248,73 @@ func (s *Session) login() error {
 // Exec 执行一条命令并返回回显（已去掉命令回显行与尾部提示符行）。
 // 命令触发 [Y/N] 等确认框时立即返回 ErrNeedsInput，不代用户应答。
 func (s *Session) Exec(cmd string) (string, error) {
-	s.resetText()
-	if err := s.writeLine(cmd); err != nil {
-		return "", err
-	}
-	text, prompt, err := s.untilPrompt(s.opts.ReadTimeout)
-	if err != nil {
-		return text, err
-	}
-	s.prompt = prompt
-	return cleanOutput(cmd, text, prompt), nil
+	out, _, err := s.exec(cmd, false)
+	return out, err
 }
 
-// PushConfig 逐条下发配置（自动进入系统视图）。
-// stop_on_error 时遇 VRP 报错即停止；已生效配置不回滚、不自动保存。
-// 以 # 开头的行视为注释/分段标记，跳过不下发。
+// exec 执行一条命令。allowConfirm=true 时，遇到纯二选一的确认框（[y/n]、[n/y]、[yes/no]）
+// 自动答 y 并继续等提示符；每条命令最多自动应答 3 次，[y/n/c] 三选一不代答。
+// 返回的命令回显保留确认框原文（便于留痕与排查），confirms 是已应答的确认框文本列表。
+func (s *Session) exec(cmd string, allowConfirm bool) (out string, confirms []string, err error) {
+	s.resetText()
+	if err := s.writeLine(cmd); err != nil {
+		return "", nil, err
+	}
+	var pre strings.Builder
+	const maxConfirms = 3
+	for {
+		text, prompt, e := s.untilPrompt(s.opts.ReadTimeout)
+		if e == nil {
+			s.prompt = prompt
+			return cleanOutput(cmd, pre.String()+text, prompt), confirms, nil
+		}
+		if !errors.Is(e, ErrNeedsInput) {
+			return pre.String() + text, confirms, e
+		}
+		line := lastLine(text)
+		if allowConfirm && interactiveRe.MatchString(line) && !yesNoRe.MatchString(line) {
+			return pre.String() + text, confirms, fmt.Errorf("%w：三选一确认框无法自动代答，请人工处理（设备停在 %q）", ErrNeedsInput, line)
+		}
+		if allowConfirm && yesNoRe.MatchString(line) && len(confirms) >= maxConfirms {
+			return pre.String() + text, confirms, fmt.Errorf("%w：连续确认框超过自动应答上限（%d 次），已停止，请人工处理（设备停在 %q）", ErrNeedsInput, maxConfirms, line)
+		}
+		if !allowConfirm || !yesNoRe.MatchString(line) {
+			return pre.String() + text, confirms, e
+		}
+		// 记下确认框之前的回显，只清已解码文本（不清 gbkTail，避免截断跨包的多字节字符），
+		// 发 y 后继续等提示符；y 的回显行不会被误判为新的确认框。
+		pre.WriteString(text)
+		pre.WriteString("\n")
+		s.text = ""
+		confirms = append(confirms, strings.TrimSpace(line))
+		if werr := s.writeLine("y"); werr != nil {
+			return pre.String(), confirms, werr
+		}
+	}
+}
+
+// PushOptions 是配置下发的选项。
+type PushOptions struct {
+	StopOnError  bool // 遇到 VRP 报错行即停止
+	AllowConfirm bool // 遇到 [y/n] 确认框自动答 y 继续（默认 false：中止并报告）
+}
+
+// PushConfig 逐条下发配置（自动进入系统视图），默认不代答确认框。
 func (s *Session) PushConfig(lines []string, stopOnError bool) ([]LineResult, bool) {
-	if _, err := s.Exec("system-view"); err != nil {
+	return s.PushConfigOpts(lines, PushOptions{StopOnError: stopOnError})
+}
+
+// PushConfigOpts 逐条下发配置（自动进入系统视图）。
+// 已生效配置不回滚、不自动保存；以 # 开头的行视为注释/分段标记，跳过不下发。
+func (s *Session) PushConfigOpts(lines []string, opt PushOptions) ([]LineResult, bool) {
+	// 视图跨连接保留：先确保回到用户视图，否则在 [xxx] 或 WLAN 子视图下 system-view 会报错。
+	if err := s.EnsureUserView(); err != nil {
 		return []LineResult{{Command: "system-view", Err: err.Error()}}, true
+	}
+	if out, err := s.Exec("system-view"); err != nil {
+		return []LineResult{{Command: "system-view", Output: out, Err: err.Error()}}, true
+	} else if IsErrorOutput(out) {
+		return []LineResult{{Command: "system-view", Output: out, IsError: true}}, true
 	}
 	results := []LineResult{}
 	stopped := false
@@ -217,8 +324,12 @@ func (s *Session) PushConfig(lines []string, stopOnError bool) ([]LineResult, bo
 		if ln == "" || strings.HasPrefix(ln, "#") {
 			continue
 		}
-		out, err := s.Exec(ln)
+		out, confirms, err := s.exec(ln, opt.AllowConfirm)
 		r := LineResult{Command: ln, Output: out}
+		if len(confirms) > 0 {
+			r.Confirmed = true
+			r.ConfirmPrompt = strings.Join(confirms, " | ")
+		}
 		if err != nil {
 			// 通信层错误：会话状态已不可靠，后续命令不再下发
 			r.Err = err.Error()
@@ -228,16 +339,98 @@ func (s *Session) PushConfig(lines []string, stopOnError bool) ([]LineResult, bo
 		}
 		r.IsError = IsErrorOutput(out)
 		results = append(results, r)
-		if r.IsError && stopOnError {
+		if r.IsError && opt.StopOnError {
 			stopped = true
 			break
 		}
 	}
 	// 尽力回到用户视图（return 在部分型号上不可用，失败可接受）
 	if !commErr {
-		_, _ = s.Exec("return")
+		_ = s.EnsureUserView()
 	}
 	return results, stopped
+}
+
+// SaveOutcome 是一次保存（含重试）的结构化结果。
+type SaveOutcome struct {
+	Output     string // 最后一次 save 的原始回显
+	Saved      bool   // 回显里出现成功标记
+	Busy       bool   // 是否遇到过 System is busy
+	RetryCount int    // 因 busy 额外重试的次数
+	LastError  string // 失败原因（busy 时是设备原话）
+	Verified   bool   // dir flash: 里看到了 vrpcfg.zip
+}
+
+// SaveWithRetry 先确保回到用户视图再保存；只在设备明确返回 System is busy 且回到提示符时退避重试，
+// 超时/连接错误不重试（避免在没拿到明确结果时叠加 save）。保存成功后用 dir flash: 辅助确认。
+func (s *Session) SaveWithRetry(attempts int, backoff time.Duration) SaveOutcome {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	res := SaveOutcome{}
+	if err := s.EnsureUserView(); err != nil {
+		res.LastError = err.Error()
+		return res
+	}
+	for i := 0; i < attempts; i++ {
+		if i > 0 && backoff > 0 {
+			time.Sleep(backoff * time.Duration(i))
+		}
+		out, err := s.Save()
+		res.Output = out
+		if err == nil && IsSaveSuccess(out) {
+			res.Saved = true
+			res.Busy = false
+			res.LastError = ""
+			res.RetryCount = i
+			res.Verified = s.VerifySaved()
+			return res
+		}
+		if err == nil && busyRe.MatchString(out) {
+			res.Busy = true
+			res.LastError = busyLine(out)
+			res.RetryCount = i + 1
+			continue
+		}
+		res.Busy = false
+		res.RetryCount = i
+		if err != nil {
+			res.LastError = err.Error()
+		} else {
+			res.LastError = lastLine(out)
+			if res.LastError == "" {
+				res.LastError = "保存未成功（回显中没有成功标记）"
+			}
+		}
+		return res
+	}
+	// 所有尝试都遇到 busy
+	res.Busy = true
+	res.RetryCount = attempts - 1
+	if res.LastError == "" {
+		res.LastError = "System is busy"
+	}
+	return res
+}
+
+// VerifySaved 用只读命令 dir flash: 辅助确认 vrpcfg.zip 存在；型号不支持或命令失败时返回 false。
+func (s *Session) VerifySaved() bool {
+	out, err := s.Exec("dir flash:")
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(out), "vrpcfg.zip")
+}
+
+// busyLine 从回显里找出含 busy 的那一行作为失败原因。
+func busyLine(out string) string {
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(strings.Trim(l, "\r"))
+		if busyRe.MatchString(l) {
+			return l
+		}
+	}
+	return "System is busy"
 }
 
 // Save 保存配置：自动应答 Y/N 确认框与默认文件名（VRP 5.130 保存确认兼容）。

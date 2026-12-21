@@ -1,3 +1,8 @@
+// 文件职责：.topo 文件的字符编码处理。
+//
+// eNSP 的 .topo 文件头写着 encoding="UNICODE"，但实际字节是 GBK、行结束是 CRLF。
+//   - Decode：字节 → 文本（先试 UTF-8，失败再按 GBK 解码）；
+//   - Encode：文本 → 字节（统一转成 CRLF，再按 GBK 编码）。
 package topo
 
 import (

@@ -32,6 +32,13 @@ type MockConfig struct {
 	// FirstBoot 模拟全新开机的 AR 路由器：给出命令行之前先问"是否停止 Auto-Config"，答 y 才放行；
 	// 停止过一次后（设备级状态，跨连接保持）不再询问。
 	FirstBoot bool
+	// StuckAtMore 模拟上一条长输出停在 ---- More ---- 分页提示上的设备：新连接先看到分页标记，
+	// 收到任意按键（q/空格等）后才给提示符。清理过一次后不再出现。
+	StuckAtMore bool
+	// ACSave 模拟 AC6605 的保存确认文字：Continue? (y/n)[n]:（没有 Are you sure 前缀）
+	ACSave bool
+	// SaveBusyTimes 前 N 次 save 返回 "Error: System is busy, please execute this command after a while"。
+	SaveBusyTimes int
 }
 
 // consoleWidth 是真机控制台一行的宽度（2026-11-27 实测）：提示符 + 命令回显超过它就折行。
@@ -49,6 +56,9 @@ type MockServer struct {
 	mu             sync.Mutex
 	saved          bool
 	autoCfgStopped bool
+	confirmCount   int
+	morePending    bool
+	saveBusyLeft   int
 	sysname        string
 	ips            []ifaceIP
 	closed         bool
@@ -61,7 +71,7 @@ func NewMockServer(cfg MockConfig) *MockServer {
 		// 随机端口理论上不会失败；失败时返回零值（Port()==0 调用方自行判断）
 		return &MockServer{cfg: cfg}
 	}
-	m := &MockServer{cfg: cfg, ln: ln, sysname: cfg.Name}
+	m := &MockServer{cfg: cfg, ln: ln, sysname: cfg.Name, morePending: cfg.StuckAtMore, saveBusyLeft: cfg.SaveBusyTimes}
 	go m.acceptLoop()
 	return m
 }
@@ -79,6 +89,13 @@ func (m *MockServer) Saved() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.saved
+}
+
+// Confirms 报告模拟设备收到的自动应答 y 的确认框次数。
+func (m *MockServer) Confirms() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.confirmCount
 }
 
 // autoConfigStopped 报告本设备是否已停止过 Auto-Config（设备级状态，跨连接保持）。
@@ -143,6 +160,51 @@ func (m *MockServer) handle(c net.Conn) {
 		}
 	}
 	refresh()
+
+	// outputLong 输出 60 行。Console 模式下每页 24 行，页尾停在 ---- More ----，等一个键：
+	// 空格/回车 = 继续，其他键 = 中断显示。返回 false 表示连接已断。
+	outputLong := func() bool {
+		const total, page = 60, 24
+		fresh := false // 刚擦除过 More 标记：后续输出接在同一行（真机行为）
+		for n := 1; n <= total; n++ {
+			if m.cfg.Console && n > 1 && (n-1)%page == 0 {
+				write("\r\n  ---- More ----")
+				k, err := r.ReadByte()
+				if err != nil {
+					return false
+				}
+				if k != ' ' && k != '\r' && k != '\n' {
+					write("\r\n" + cur)
+					break
+				}
+				// 真机的擦除方式：光标左移 42 列 → 打印 42 个空格 → 再左移 42 列
+				write("\x1b[42D" + strings.Repeat(" ", 42) + "\x1b[42D")
+				fresh = true
+			}
+			if fresh {
+				write("line " + strconv.Itoa(n))
+				fresh = false
+			} else {
+				write("\r\nline " + strconv.Itoa(n))
+			}
+		}
+		write("\r\n" + cur)
+		return true
+	}
+
+	// 模拟设备停在 ---- More ---- 分页提示上的状态（控制台状态跨连接保留）：收到按键后才继续
+	m.mu.Lock()
+	pendingMore := m.morePending
+	m.mu.Unlock()
+	if pendingMore {
+		write("\r\n  ---- More ----")
+		if _, err := readLine(r); err != nil {
+			return
+		}
+		m.mu.Lock()
+		m.morePending = false
+		m.mu.Unlock()
+	}
 
 	// 真机行为：新连接保持静默，收到回车才回显
 	if m.cfg.Silent {
@@ -220,33 +282,90 @@ func (m *MockServer) handle(c net.Conn) {
 		case cmd == "display version":
 			write("\r\n" + gbkEncode("华为路由器") + "\r\nVersion 5.160 (V300R019C10)\r\n" + cur)
 		case cmd == "display long":
-			// 60 行输出。Console 模式下每页 24 行，页尾停在 ---- More ----，等一个键：
-			// 空格/回车 = 继续，其他键 = 中断显示
-			const total, page = 60, 24
-			fresh := false // 刚擦除过 More 标记：后续输出接在同一行（真机行为）
-			for n := 1; n <= total; n++ {
-				if m.cfg.Console && n > 1 && (n-1)%page == 0 {
-					write("\r\n  ---- More ----")
-					k, err := r.ReadByte()
-					if err != nil {
-						return
-					}
-					if k != ' ' && k != '\r' && k != '\n' {
-						write("\r\n" + cur)
-						break
-					}
-					// 真机的擦除方式：光标左移 42 列 → 打印 42 个空格 → 再左移 42 列
-					write("\x1b[42D" + strings.Repeat(" ", 42) + "\x1b[42D")
-					fresh = true
-				}
-				if fresh {
-					write("line " + strconv.Itoa(n))
-					fresh = false
-				} else {
-					write("\r\nline " + strconv.Itoa(n))
-				}
+			if !outputLong() {
+				return
 			}
-			write("\r\n" + cur)
+		case cmd == "confirm-cmd":
+			// 模拟 AC 上的国家码确认框（2026-12-15 真机留痕原文）
+			write("\r\nWarning: Modifying the country code will clear channel, power and antenna gain configurations of the radio and reset the AP. Continue?[Y/N]:")
+			ans, err := readLine(r)
+			if err != nil {
+				return
+			}
+			if strings.EqualFold(strings.TrimSpace(ans), "y") {
+				m.mu.Lock()
+				m.confirmCount++
+				m.mu.Unlock()
+				write("\r\nInfo: confirmed.\r\n" + cur)
+			} else {
+				write("\r\nInfo: cancelled.\r\n" + cur)
+			}
+		case cmd == "confirm-twice":
+			ok := true
+			for i := 0; i < 2; i++ {
+				write("\r\nWarning: This operation may cause AP reset. Whether to continue? [Y/N]:")
+				ans, err := readLine(r)
+				if err != nil {
+					return
+				}
+				if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+					ok = false
+					break
+				}
+				m.mu.Lock()
+				m.confirmCount++
+				m.mu.Unlock()
+			}
+			if ok {
+				write("\r\nInfo: confirmed twice.\r\n" + cur)
+			} else {
+				write("\r\nInfo: cancelled.\r\n" + cur)
+			}
+		case cmd == "confirm-many":
+			ok := true
+			for i := 0; i < 5; i++ {
+				write("\r\nWarning: step " + strconv.Itoa(i+1) + " continue? [Y/N]:")
+				ans, err := readLine(r)
+				if err != nil {
+					return
+				}
+				if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+					ok = false
+					break
+				}
+				m.mu.Lock()
+				m.confirmCount++
+				m.mu.Unlock()
+			}
+			if ok {
+				write("\r\nInfo: confirmed many.\r\n" + cur)
+			} else {
+				write("\r\nInfo: cancelled.\r\n" + cur)
+			}
+		case cmd == "confirm-ync":
+			// 三选一确认框：客户端即使开了代答也不应替用户选
+			write("\r\nWarning: choose one [Y/N/C]:")
+			if _, err := readLine(r); err != nil {
+				return
+			}
+			write("\r\nInfo: skipped.\r\n" + cur)
+		case cmd == "confirm-long":
+			write("\r\nWarning: continue? [Y/N]:")
+			ans, err := readLine(r)
+			if err != nil {
+				return
+			}
+			if !strings.EqualFold(strings.TrimSpace(ans), "y") {
+				write("\r\nInfo: cancelled.\r\n" + cur)
+				break
+			}
+			m.mu.Lock()
+			m.confirmCount++
+			m.mu.Unlock()
+			write("\r\nInfo: confirmed.\r\n")
+			if !outputLong() {
+				return
+			}
 		case cmd == "display current-configuration" || strings.HasPrefix(cmd, "display current-configuration | "):
 			m.mu.Lock()
 			b := "#\r\nsysname " + m.sysname + "\r\n"
@@ -269,6 +388,11 @@ func (m *MockServer) handle(c net.Conn) {
 			}
 			write("\r\n" + strings.Join(body, "\r\n") + "\r\n" + cur)
 		case cmd == "system-view":
+			// 真机：已在系统视图/子视图里再发 system-view 会报错（视图跨连接保留时最容易踩到）
+			if inSys || view != "" {
+				write("\r\n     ^\r\nError: Unrecognized command found at '^' position.\r\n" + cur)
+				break
+			}
 			inSys = true
 			write("\r\n[" + name + "]")
 		case strings.HasPrefix(cmd, "interface "):
@@ -307,8 +431,23 @@ func (m *MockServer) handle(c net.Conn) {
 			refresh()
 			write("\r\n" + cur)
 		case cmd == "save":
-			// 回显照真机 AR 路由器的 save 流程
-			write("\r\n  The current configuration will be written to the device. \r\n  Are you sure to continue? (y/n)[n]:")
+			// AC6605 的 save 可能先报 System is busy，过一会儿再执行才成功
+			m.mu.Lock()
+			busy := m.saveBusyLeft > 0
+			if busy {
+				m.saveBusyLeft--
+			}
+			m.mu.Unlock()
+			if busy {
+				write("\r\nError: System is busy, please execute this command after a while\r\n" + cur)
+				break
+			}
+			// 回显照真机 AR 路由器的 save 流程；ACSave 时省略 Are you sure 前缀，只用 (y/n)[n]
+			if m.cfg.ACSave {
+				write("\r\n  The current configuration will be written to the device. Continue? (y/n)[n]:")
+			} else {
+				write("\r\n  The current configuration will be written to the device. \r\n  Are you sure to continue? (y/n)[n]:")
+			}
 			y, err := readLine(r)
 			if err != nil {
 				return
@@ -327,6 +466,15 @@ func (m *MockServer) handle(c net.Conn) {
 				write("\r\n  It will take several minutes to save configuration file, please wait......\r\n  Configuration file had been saved successfully\r\n  Note: The configuration file will take effect after being activated\r\n" + cur)
 			} else {
 				write("\r\nInfo: Configuration save cancelled.\r\n" + cur)
+			}
+		case cmd == "dir flash:" || cmd == "dir flash:/":
+			m.mu.Lock()
+			saved := m.saved
+			m.mu.Unlock()
+			if saved {
+				write("\r\nDirectory of flash:/\r\n\r\n  Idx  Attr     Size(Byte)  Date        Time       FileName\r\n    0  -rw-         1234  Dec 21 2026 18:00:00   vrpcfg.zip\r\n\r\n" + cur)
+			} else {
+				write("\r\nDirectory of flash:/\r\n\r\n  Idx  Attr     Size(Byte)  Date        Time       FileName\r\n\r\n" + cur)
 			}
 		case cmd == "reset-saved":
 			// 交互式命令：停在确认框上等待输入

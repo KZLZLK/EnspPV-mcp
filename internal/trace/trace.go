@@ -1,5 +1,13 @@
 // Package trace 记录下发过的命令（一行一条 JSON），并给出按设备的汇总。
 // 用于"命令留痕"：出问题后能查清某台设备在什么时候收到过什么命令、哪条报错。
+// 文件职责：命令留痕（审计日志）的写入、读取、脱敏与汇总。
+//
+// 留痕文件是 JSONL（一行一条 Entry），位置在 exe 同目录 data/trace/commands.jsonl：
+//   - Log：追加一条记录（写入前对命令里的口令类参数做 Redact 脱敏）；文件超过 8MB 自动轮转为 .1；
+//   - Recent：读取最近 limit 条；
+//   - Summarize：按端口汇总（同一端口即使先后用设备名/端口号记录也会合并），统计总条数/失败条数/最后时间。
+//
+// 安全要点：留痕里绝不出现明文口令；凭据（console 用户名/密码）本身从不写入留痕。
 package trace
 
 import (
@@ -8,18 +16,42 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 // Entry 是一条命令记录。
 type Entry struct {
-	Time    string `json:"time"`
-	Device  string `json:"device"`
-	Port    int    `json:"port"`
-	Command string `json:"command"`
-	IsError bool   `json:"isError,omitempty"`
-	Err     string `json:"err,omitempty"`
+	Time      string `json:"time"`
+	Device    string `json:"device"`
+	Port      int    `json:"port"`
+	Command   string `json:"command"`
+	IsError   bool   `json:"isError,omitempty"`
+	Err       string `json:"err,omitempty"`
+	Confirmed bool   `json:"confirmed,omitempty"` // 下发时自动应答过 [Y/N] 确认框
+}
+
+// 留痕脱敏：配置里的口令类参数一律写成 ******，避免明文口令落盘。
+var redactPatterns = []struct {
+	re   *regexp.Regexp
+	repl string
+}{
+	{regexp.MustCompile(`(?i)\b(pass-phrase)\s+\S+`), "$1 ******"},
+	{regexp.MustCompile(`(?i)\b(password)\s+(?:(?:simple|cipher|irreversible-cipher)\s+)?\S+`), "$1 ******"},
+	{regexp.MustCompile(`(?i)\b(secret)\s+(?:(?:simple|cipher)\s+)?\S+`), "$1 ******"},
+	{regexp.MustCompile(`(?i)\b(cipher)\s+\S+`), "$1 ******"},
+	{regexp.MustCompile(`(?i)\b(community)\s+(?:(?:read|write)\s+)?\S+`), "$1 ******"},
+}
+
+// Redact 返回脱敏后的命令文本（只替换口令类参数，其余原样保留）。
+func Redact(cmd string) string {
+	for _, p := range redactPatterns {
+		cmd = p.re.ReplaceAllString(cmd, p.repl)
+	}
+	return cmd
 }
 
 // Stat 是按设备的汇总。
@@ -55,11 +87,12 @@ func Open(path string) (*Recorder, error) {
 // Path 返回留痕文件路径。
 func (r *Recorder) Path() string { return r.path }
 
-// Log 追加一条记录。
+// Log 追加一条记录。命令里的口令类参数先脱敏再落盘。
 func (r *Recorder) Log(e Entry) error {
 	if e.Time == "" {
 		e.Time = time.Now().Format("2006-01-02 15:04:05")
 	}
+	e.Command = Redact(e.Command)
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
@@ -113,19 +146,31 @@ func (r *Recorder) Recent(limit int) ([]Entry, error) {
 }
 
 // Summarize 按设备汇总（保持首次出现顺序）。
+// 同一端口即使先后用设备名、端口号等不同写法记录，也合并为一条；显示名优先取非纯端口号的名字。
 func Summarize(entries []Entry) []Stat {
 	idx := map[string]int{}
 	out := []Stat{}
 	for _, e := range entries {
-		k := e.Device
-		if k == "" {
-			k = fmt.Sprintf("端口 %d", e.Port)
+		var k string
+		switch {
+		case e.Port > 0:
+			k = "p:" + strconv.Itoa(e.Port)
+		case e.Device != "":
+			k = "d:" + e.Device
+		default:
+			k = "d:端口 0"
 		}
 		i, ok := idx[k]
 		if !ok {
+			name := e.Device
+			if name == "" {
+				name = fmt.Sprintf("端口 %d", e.Port)
+			}
 			idx[k] = len(out)
-			out = append(out, Stat{Device: k, Port: e.Port})
+			out = append(out, Stat{Device: name, Port: e.Port})
 			i = idx[k]
+		} else if isPortName(out[i].Device) && !isPortName(e.Device) && e.Device != "" {
+			out[i].Device = e.Device
 		}
 		out[i].Total++
 		if e.IsError || e.Err != "" {
@@ -134,4 +179,17 @@ func Summarize(entries []Entry) []Stat {
 		out[i].LastTime = e.Time
 	}
 	return out
+}
+
+// isPortName 判断汇总显示名是否只是端口写法（如 "2000"、"port:2000"、"端口 2000"）。
+func isPortName(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	t := strings.TrimPrefix(s, "port:")
+	if _, err := strconv.Atoi(t); err == nil {
+		return true
+	}
+	return strings.HasPrefix(s, "端口 ")
 }

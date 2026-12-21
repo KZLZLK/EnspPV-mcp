@@ -1,6 +1,12 @@
 // mockdev：手动联调用的模拟 eNSP 设备。
 // 用法：go run ./test/mockdev --name R1（打印监听端口后常驻，Ctrl+C 退出）
 // 之后可对 EnspPV-mcp 调用 device_scan/device_exec/device_push_config/device_save 做全链路验证。
+// 文件职责：手动联调用的模拟 eNSP 设备进程。
+//
+// 用法：go run ./test/mockdev --name R1 [--user admin --pass huawei@123]
+// 启动后会打印监听的 127.0.0.1 随机端口并常驻（Ctrl+C 退出）；
+// 之后可让 EnspPV-mcp 用 device_scan / device_exec / device_push_config / device_save 对该端口做全链路联调。
+// 模拟行为在 internal/vrp/mock.go 里实现（GBK、分页、确认框、保存、Auto-Config 等）。
 package main
 
 import (

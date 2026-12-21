@@ -1,4 +1,11 @@
 // Package batch 并发向多台设备下发配置：单台失败不影响其他设备。
+// 文件职责：多台设备并发下发配置。
+//
+// 设计要点：
+//   - Run 用固定大小的信号量控制并发数（默认 4，上限 16），每个 Job 独立连接、互不影响；
+//   - 每台设备的结果（Result）包含：是否成功、生效条数、停在哪条命令、失败回显、保存结果、
+//     自动应答确认框次数，以及实际执行过的行（Lines，供上层写留痕，json 不输出）；
+//   - 保存走 vrp.SaveWithRetry：中途停止时不保存；遇到 System is busy 自动退避重试。
 package batch
 
 import (
@@ -11,26 +18,33 @@ import (
 
 // Job 是一台设备的下发任务。
 type Job struct {
-	Name   string   // 设备名（仅用于结果标识）
-	Port   int      // console 端口
-	Config []string // 配置行
-	Save   bool     // 下发成功后是否保存
+	Name          string   // 设备名（仅用于结果标识）
+	Port          int      // console 端口
+	Username      string   // console 用户名（需要认证时）
+	Password      string   // console 密码（需要认证时）
+	Config        []string // 配置行
+	Save          bool     // 下发成功后是否保存
+	AnswerConfirm bool     // 遇到 [y/n] 确认框自动答 y
 }
 
 // Result 是一台设备的执行结果。
 type Result struct {
-	Name          string   `json:"name"`
-	Port          int      `json:"port"`
-	OK            bool     `json:"ok"`
-	Applied       int      `json:"applied"`           // 生效的命令条数
-	Stopped       bool     `json:"stopped,omitempty"` // 是否因报错提前停止
-	FailedCommand string   `json:"failedCommand,omitempty"`
-	FailedOutput  string   `json:"failedOutput,omitempty"`
-	Err           string   `json:"err,omitempty"`   // 连接/通信错误
-	Notes         []string `json:"notes,omitempty"` // 登录时替调用方应答的固定提问
-	Saved         bool     `json:"saved,omitempty"`
-	SaveError     string   `json:"saveError,omitempty"`
-	DurationMs    int64    `json:"durationMs"`
+	Name          string           `json:"name"`
+	Port          int              `json:"port"`
+	OK            bool             `json:"ok"`
+	Applied       int              `json:"applied"`           // 生效的命令条数
+	Stopped       bool             `json:"stopped,omitempty"` // 是否因报错提前停止
+	FailedCommand string           `json:"failedCommand,omitempty"`
+	FailedOutput  string           `json:"failedOutput,omitempty"`
+	Err           string           `json:"err,omitempty"`   // 连接/通信错误
+	Notes         []string         `json:"notes,omitempty"` // 登录时替调用方应答的固定提问
+	Saved         bool             `json:"saved,omitempty"`
+	SaveError     string           `json:"saveError,omitempty"`
+	SaveBusy      bool             `json:"saveBusy,omitempty"`
+	SaveRetries   int              `json:"saveRetries,omitempty"`
+	Confirmed     int              `json:"confirmed,omitempty"` // 自动应答确认框的次数
+	Lines         []vrp.LineResult `json:"-"`                   // 实际执行过的行（供命令留痕用）
+	DurationMs    int64            `json:"durationMs"`
 }
 
 // Run 并发执行所有任务，返回与 jobs 同序的结果。concurrency<=0 时默认 4，上限 16。
@@ -60,7 +74,7 @@ func Run(jobs []Job, concurrency int) []Result {
 func runOne(j Job) Result {
 	start := time.Now()
 	r := Result{Name: j.Name, Port: j.Port}
-	sess, err := vrp.Connect(vrp.Options{Port: j.Port})
+	sess, err := vrp.Connect(vrp.Options{Port: j.Port, Username: j.Username, Password: j.Password})
 	if err != nil {
 		r.Err = err.Error()
 		r.DurationMs = time.Since(start).Milliseconds()
@@ -68,9 +82,15 @@ func runOne(j Job) Result {
 	}
 	defer sess.Close()
 	r.Notes = sess.Notes()
-	lines, stopped := sess.PushConfig(j.Config, true)
+	// 下发配置：PushConfigOpts 内部会先逐级 return 回用户视图，再进系统视图逐行执行。
+	// Lines 保存实际执行过的行（连接失败或提前停止后没下发的行不在里面），供上层写留痕。
+	lines, stopped := sess.PushConfigOpts(j.Config, vrp.PushOptions{StopOnError: true, AllowConfirm: j.AnswerConfirm})
+	r.Lines = lines
 	applied := 0
 	for _, lr := range lines {
+		if lr.Confirmed {
+			r.Confirmed++
+		}
 		if lr.IsError || lr.Err != "" {
 			if r.FailedCommand == "" {
 				r.FailedCommand = lr.Command
@@ -85,11 +105,14 @@ func runOne(j Job) Result {
 	}
 	r.Applied = applied
 	r.Stopped = stopped
+	// 只有"没有中途停止且没有通信错误"才保存；SaveWithRetry 会自动回用户视图并处理 busy 重试。
 	if j.Save && !stopped && r.Err == "" {
-		out, serr := sess.Save()
-		r.Saved = serr == nil && vrp.IsSaveSuccess(out)
+		so := sess.SaveWithRetry(3, 2*time.Second)
+		r.Saved = so.Saved
+		r.SaveBusy = so.Busy
+		r.SaveRetries = so.RetryCount
 		if !r.Saved {
-			r.SaveError = firstNonEmpty(errText(serr), lastLine(out), "保存未成功")
+			r.SaveError = firstNonEmpty(so.LastError, "保存未成功")
 		}
 	}
 	r.OK = r.Err == "" && !stopped && (!j.Save || r.Saved)

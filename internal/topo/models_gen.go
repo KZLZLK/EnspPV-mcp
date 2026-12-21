@@ -2,6 +2,12 @@
 // 数据来源：eNSP res/items.xml（型号/分类/描述）+ examples 下 40 个官方拓扑（真实槽位结构）。
 // 重新生成：node dev/gen-models.mjs
 
+// 文件职责：型号表数据（自动生成，请勿手工修改）。
+//
+// 生成脚本：dev/gen-models.mjs（读取 eNSP 安装目录的 items.xml 与 examples 下的官方拓扑，只读）。
+// 每个型号记录：名称、分类（AR/LSW/WLAN/FW/CLIENT/OTHER）、来源（sample=真实样本 /
+// inferred=按接口描述推断 / default=默认值 / unknown）、接口起始编号、是否有 console 口、
+// 槽位与接口结构（Slots）、官方描述（Desc）、设备属性（Attrs）与终端默认 settings。
 package topo
 
 var modelTable = map[string]ModelInfo{

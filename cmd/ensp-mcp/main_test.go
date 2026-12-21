@@ -15,6 +15,7 @@ import (
 	"github.com/YZKZK01/EnspPV-mcp/internal/mcp"
 	"github.com/YZKZK01/EnspPV-mcp/internal/registry"
 	"github.com/YZKZK01/EnspPV-mcp/internal/safefile"
+	"github.com/YZKZK01/EnspPV-mcp/internal/topo"
 	"github.com/YZKZK01/EnspPV-mcp/internal/trace"
 	"github.com/YZKZK01/EnspPV-mcp/internal/vrp"
 )
@@ -169,15 +170,17 @@ func TestDeviceToolsE2E(t *testing.T) {
 		t.Fatalf("读回结果异常: %s", cfg)
 	}
 
-	// device_save：saved 判定落到结果里
+	// device_save：saved/verified 判定落到结果里
 	var sv struct {
-		Saved bool `json:"saved"`
+		Saved      bool `json:"saved"`
+		Verified   bool `json:"verified"`
+		RetryCount int  `json:"retryCount"`
 	}
 	if err := json.Unmarshal([]byte(toolText(t, resps, 6)), &sv); err != nil {
 		t.Fatalf("device_save 结果解析失败: %v", err)
 	}
-	if !sv.Saved || resps[6].Result.IsError {
-		t.Fatalf("device_save 应返回 saved=true: %s", toolText(t, resps, 6))
+	if !sv.Saved || !sv.Verified || sv.RetryCount != 0 || resps[6].Result.IsError {
+		t.Fatalf("device_save 应返回 saved=true、verified=true、retryCount=0: %s", toolText(t, resps, 6))
 	}
 }
 
@@ -404,5 +407,370 @@ func TestDeviceAuthAndConfirm(t *testing.T) {
 	}
 	if !exec.Aborted || len(exec.Results) != 1 || !strings.Contains(exec.Results[0].Err, "确认框") || !resps[5].Result.IsError {
 		t.Fatalf("确认框应立即中止且不执行后续命令: %s", out)
+	}
+}
+
+// 拓扑里的无 console 终端与 AP 名称校正：topo_info 标出 guiOnly；device_scan(topo=...) 把 Huawei 改成 AP1。
+func TestTopoGuiOnlyAndScanSync(t *testing.T) {
+	ac := vrp.NewMockServer(vrp.MockConfig{Name: "AC1"})
+	ap := vrp.NewMockServer(vrp.MockConfig{Name: "Huawei"}) // AP 上线前的默认提示符
+	defer ac.Close()
+	defer ap.Close()
+
+	tp, err := topo.Generate(topo.Spec{Devices: []topo.SpecDevice{
+		{Name: "AC1", Model: "AC6605"},
+		{Name: "AP1", Model: "AP5030"},
+		{Name: "STA1", Model: "STA"},
+	}})
+	if err != nil {
+		t.Fatalf("生成 WLAN 拓扑失败: %v", err)
+	}
+	tp.Devices[0].ComPort = ac.Port()
+	tp.Devices[1].ComPort = ap.Port()
+	data, err := topo.Marshal(tp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := registry.New(filepath.Join(t.TempDir(), "registry.json"))
+	_ = reg.Upsert(registry.Device{Name: "ac1-yzk32", Port: ac.Port(), Source: "scan"})
+	_ = reg.Upsert(registry.Device{Name: "Huawei", Port: ap.Port(), Source: "scan"})
+	env := newEnv(t, reg)
+	if err := env.sb.WriteFile("wlan.topo", data, true); err != nil {
+		t.Fatal(err)
+	}
+	p := strconv.Itoa(ap.Port())
+	resps := runRPCEnv(t, env,
+		call(2, "topo_info", `{"path":"wlan.topo"}`),
+		call(3, "device_scan", `{"topo":"wlan.topo","from":`+p+`,"to":`+p+`}`),
+		call(4, "device_exec", `{"target":"STA1","command":"display version"}`),
+		call(5, "device_exec", `{"target":"ac1-yzk32","command":"display version"}`),
+		call(6, "device_exec", `{"target":"AP1","command":"display version"}`),
+	)
+
+	out2 := toolText(t, resps, 2)
+	var ti struct {
+		GuiOnly []struct {
+			Name string `json:"name"`
+			Hint string `json:"hint"`
+		} `json:"guiOnly"`
+		Note    string `json:"note"`
+		Devices []struct {
+			Name      string `json:"name"`
+			ConfigVia string `json:"configVia"`
+			GUIOnly   bool   `json:"guiOnly"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal([]byte(out2), &ti); err != nil {
+		t.Fatalf("topo_info 解析失败: %v (%s)", err, out2)
+	}
+	if len(ti.GuiOnly) != 1 || ti.GuiOnly[0].Name != "STA1" || !strings.Contains(ti.GuiOnly[0].Hint, "双击") || !strings.Contains(ti.Note, "device_scan") {
+		t.Fatalf("topo_info 应标出 STA1 guiOnly 并提示用 device_scan 同步: %s", out2)
+	}
+	via := map[string]string{}
+	for _, d := range ti.Devices {
+		via[d.Name] = d.ConfigVia
+	}
+	if via["AC1"] != "cli" || via["AP1"] != "ac" || via["STA1"] != "gui" {
+		t.Errorf("configVia 不对: %+v", via)
+	}
+
+	out3 := toolText(t, resps, 3)
+	if resps[3].Result.IsError || !strings.Contains(out3, `"name": "AP1"`) || !strings.Contains(out3, `"model": "AP5030"`) || !strings.Contains(out3, `"guiOnly"`) || !strings.Contains(out3, `"topoSync"`) || !strings.Contains(out3, `"mac": "54-89-98-`) {
+		t.Fatalf("device_scan 应按拓扑校正名称并在 guiOnly 里带 MAC: %s", out3)
+	}
+	if d, err := reg.Find("AP1"); err != nil || d.Port != ap.Port() || d.Source != "topo" {
+		t.Fatalf("注册表应记录 AP1: %+v %v", d, err)
+	}
+	if d, err := reg.Find("Huawei"); err != nil || d.Name != "AP1" {
+		t.Fatalf("Huawei 应作为别名指向 AP1: %+v %v", d, err)
+	}
+	if out4 := toolText(t, resps, 4); !resps[4].Result.IsError || !strings.Contains(out4, "没有 console") || !strings.Contains(out4, "双击") {
+		t.Fatalf("STA1 应报无 console 并提示图形界面: %s", out4)
+	}
+	if out5 := toolText(t, resps, 5); resps[5].Result.IsError || !strings.Contains(out5, "Version 5.160") {
+		t.Fatalf("旧名别名应仍可访问设备: %s", out5)
+	}
+	if out6 := toolText(t, resps, 6); resps[6].Result.IsError || !strings.Contains(out6, "Version 5.160") {
+		t.Fatalf("AP1 应可访问: %s", out6)
+	}
+}
+
+// WLAN 草案 + answer_confirm 代答开关 + 留痕脱敏。
+func TestWLANConfigDraftAndAnswerConfirm(t *testing.T) {
+	ms := vrp.NewMockServer(vrp.MockConfig{Name: "AC1"})
+	defer ms.Close()
+	env := newEnv(t, registry.New(""))
+	rec, err := trace.Open(filepath.Join(t.TempDir(), "commands.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.rec = rec
+	p := strconv.Itoa(ms.Port())
+	params := `{"sourceIface":"vlanif 100","regDomain":"gok1","security":{"name":"gok","passPhrase":"Example@123"},"ssid":{"name":"gok","ssid":"gok-student"},"vap":{"name":"gok","serviceVlan":101},"apGroup":{"name":"gok"},"aps":[{"id":0,"mac":"00E0-FCF0-4490","name":"ap1"}]}`
+	resps := runRPCEnv(t, env,
+		call(2, "config_draft", `{"kind":"wlan-ac","params":`+params+`}`),
+		call(3, "device_push_config", `{"target":"`+p+`","config":"confirm-cmd\nsysname AC1","save":true}`),
+	)
+	out2 := toolText(t, resps, 2)
+	for _, want := range []string{
+		"capwap source interface vlanif 100",
+		"security wpa-wpa2 psk pass-phrase Example@123 aes",
+		"ssid gok-student",
+		"service-vlan vlan-id 101",
+		"ap-id 0 ap-mac 00E0-FCF0-4490",
+		"# [需确认]",
+	} {
+		if !strings.Contains(out2, want) {
+			t.Errorf("wlan-ac 草案缺少 %q", want)
+		}
+	}
+
+	// 默认不代答：停在确认框、不保存、整体 isError
+	out3 := toolText(t, resps, 3)
+	var push struct {
+		StoppedEarly bool `json:"stoppedEarly"`
+		Results      []struct {
+			Confirmed bool `json:"confirmed"`
+		} `json:"results"`
+		Save struct {
+			Saved   bool `json:"saved"`
+			Skipped bool `json:"skipped"`
+		} `json:"save"`
+	}
+	if err := json.Unmarshal([]byte(out3), &push); err != nil {
+		t.Fatalf("device_push_config 结果解析失败: %v (%s)", err, out3)
+	}
+	if !push.StoppedEarly || !resps[3].Result.IsError || push.Save.Saved || !push.Save.Skipped || ms.Saved() {
+		t.Fatalf("默认遇确认框应中止且不保存: %s", out3)
+	}
+	if ms.Confirms() != 0 {
+		t.Fatalf("默认不应答 y，实际应答 %d 次", ms.Confirms())
+	}
+
+	// 第二次调用：answer_confirm=true，自动答 y、继续下发并保存
+	resps = runRPCEnv(t, env,
+		call(4, "device_push_config", `{"target":"`+p+`","config":"confirm-cmd\nsecurity wpa-wpa2 psk pass-phrase Example@123 aes\nsysname AC1","stop_on_error":false,"answer_confirm":true,"save":true}`),
+		call(5, "trace_report", `{"limit":50}`),
+	)
+	out4 := toolText(t, resps, 4)
+	if resps[4].Result.IsError || !strings.Contains(out4, `"confirmed": true`) || !strings.Contains(out4, `"saved": true`) || ms.Confirms() != 1 || !ms.Saved() {
+		t.Fatalf("answer_confirm 应自动应答并保存: %s", out4)
+	}
+
+	// 留痕：口令类参数脱敏
+	all, _ := rec.Recent(50)
+	foundRedacted := false
+	for _, e := range all {
+		if strings.Contains(e.Command, "Example@123") {
+			t.Errorf("留痕不应含明文口令: %+v", e)
+		}
+		if strings.Contains(e.Command, "pass-phrase ******") {
+			foundRedacted = true
+		}
+	}
+	if !foundRedacted {
+		t.Errorf("留痕应记录脱敏后的 pass-phrase 行: %+v", all)
+	}
+	// trace_report 正常返回
+	if out5 := toolText(t, resps, 5); !strings.Contains(out5, `"count"`) || !strings.Contains(out5, "confirmed") {
+		t.Errorf("trace_report 结果异常: %s", out5)
+	}
+}
+
+// lab_verify：reachable 的三种语义 + 认证设备 + 不存在目标不算不可达。
+func TestLabVerifyReachableAndAuth(t *testing.T) {
+	auth := vrp.NewMockServer(vrp.MockConfig{Name: "SW1", User: "admin", Pass: "huawei@123"})
+	defer auth.Close()
+	dead := vrp.NewMockServer(vrp.MockConfig{Name: "X"})
+	deadPort := dead.Port()
+	dead.Close()
+	env := newEnv(t, registry.New(""))
+	pAuth := strconv.Itoa(auth.Port())
+	pDead := strconv.Itoa(deadPort)
+	resps := runRPCEnv(t, env,
+		call(2, "lab_verify", `{"username":"admin","password":"huawei@123","checks":[{"target":"`+pAuth+`","command":"display version","expect":{"contains":"Version 5.160"}}]}`),
+		call(3, "lab_verify", `{"checks":[{"target":"STA1","expect":{"reachable":false}},{"target":"`+pDead+`","expect":{"reachable":false}},{"target":"`+pAuth+`","command":"display version","expect":{"reachable":true}}]}`),
+	)
+	var okRes struct {
+		Passed    int  `json:"passed"`
+		Total     int  `json:"total"`
+		AllPassed bool `json:"allPassed"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, resps, 2)), &okRes); err != nil || okRes.Passed != 1 || okRes.Total != 1 || !okRes.AllPassed {
+		t.Fatalf("带凭据验收应通过: %v %s", err, toolText(t, resps, 2))
+	}
+	var vr struct {
+		Passed  int `json:"passed"`
+		Total   int `json:"total"`
+		Results []struct {
+			Pass   bool   `json:"pass"`
+			Detail string `json:"detail"`
+		} `json:"results"`
+	}
+	out3 := toolText(t, resps, 3)
+	if err := json.Unmarshal([]byte(out3), &vr); err != nil {
+		t.Fatalf("lab_verify 结果解析失败: %v (%s)", err, out3)
+	}
+	if vr.Passed != 1 || vr.Total != 3 {
+		t.Fatalf("应为 1/3（只有不可达的端口通过）: %s", out3)
+	}
+	if vr.Results[0].Pass || !strings.Contains(vr.Results[0].Detail, "目标设备不存在") {
+		t.Errorf("STA1 不存在，reachable:false 不能判通过: %+v", vr.Results[0])
+	}
+	if !vr.Results[1].Pass {
+		t.Errorf("连不上的端口 reachable:false 应通过: %+v", vr.Results[1])
+	}
+	if vr.Results[2].Pass {
+		t.Errorf("需要认证却没给凭据，reachable:true 应失败: %+v", vr.Results[2])
+	}
+}
+
+// 中途停止（stop_on_error）时不保存，且整体标记 isError。
+func TestPushStopsAndSkipsSave(t *testing.T) {
+	ms := vrp.NewMockServer(vrp.MockConfig{Name: "R1"})
+	defer ms.Close()
+	env := newEnv(t, registry.New(""))
+	p := strconv.Itoa(ms.Port())
+	resps := runRPCEnv(t, env,
+		call(2, "device_push_config", `{"target":"`+p+`","config":"sysname A\nbad-cmd\nsysname B","stop_on_error":true,"save":true}`),
+	)
+	out := toolText(t, resps, 2)
+	var push struct {
+		StoppedEarly bool `json:"stoppedEarly"`
+		Results      []struct {
+			Command string `json:"command"`
+		} `json:"results"`
+		Save struct {
+			Saved   bool `json:"saved"`
+			Skipped bool `json:"skipped"`
+		} `json:"save"`
+	}
+	if err := json.Unmarshal([]byte(out), &push); err != nil {
+		t.Fatalf("结果解析失败: %v (%s)", err, out)
+	}
+	if !push.StoppedEarly || len(push.Results) != 2 || push.Save.Saved || !push.Save.Skipped || ms.Saved() {
+		t.Fatalf("中途停止应跳过保存: %s", out)
+	}
+	if !resps[2].Result.IsError {
+		t.Fatalf("中途停止应标记 isError: %s", out)
+	}
+}
+
+// 批量下发：留痕只记录实际执行过的行（连不上的设备不产生记录）。
+func TestBatchTraceOnlyExecutedLines(t *testing.T) {
+	d1 := vrp.NewMockServer(vrp.MockConfig{Name: "R1"})
+	defer d1.Close()
+	dead := vrp.NewMockServer(vrp.MockConfig{Name: "X"})
+	deadPort := dead.Port()
+	dead.Close()
+	env := newEnv(t, registry.New(""))
+	rec, err := trace.Open(filepath.Join(t.TempDir(), "commands.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.rec = rec
+	p1, p2 := strconv.Itoa(d1.Port()), strconv.Itoa(deadPort)
+	resps := runRPCEnv(t, env,
+		call(2, "device_batch", `{"configs":{"`+p1+`":"sysname R1\nbad-cmd\nsysname B","`+p2+`":"sysname X"},"save":false}`),
+		call(3, "trace_report", `{"limit":100}`),
+	)
+	out2 := toolText(t, resps, 2)
+	if !strings.Contains(out2, `"failed": 2`) {
+		t.Fatalf("一台报错停止、一台连不上，应两台都失败: %s", out2)
+	}
+	all, _ := rec.Recent(100)
+	if len(all) != 2 {
+		t.Fatalf("只应记录实际执行的 2 行（连不上的设备不记），实际 %d: %+v", len(all), all)
+	}
+	for _, e := range all {
+		if e.Command == "sysname B" || e.Command == "sysname X" {
+			t.Errorf("未执行的行不应进入留痕: %+v", e)
+		}
+	}
+	if !strings.Contains(toolText(t, resps, 3), `"count": 2`) {
+		t.Errorf("trace_report 应为 2 条: %s", toolText(t, resps, 3))
+	}
+}
+
+// topo_export format=both 写三个互不覆盖的文件；topo_models 返回接口构成。
+func TestTopoExportBothAndModels(t *testing.T) {
+	env := newEnv(t, registry.New(""))
+	spec := `{"devices":[{"name":"R1","model":"AR2220"},{"name":"SW1","model":"S5700"}],"links":[{"from":"R1","to":"SW1","fromIndex":0,"toIndex":0}]}`
+	resps := runRPCEnv(t, env,
+		call(2, "topo_create", `{"spec":`+spec+`,"out":"lab.topo"}`),
+		call(3, "topo_export", `{"path":"lab.topo","format":"both","out":"exp/lab.csv"}`),
+		call(4, "topo_models", `{}`),
+	)
+	out3 := toolText(t, resps, 3)
+	var ex struct {
+		Files []string `json:"files"`
+	}
+	if err := json.Unmarshal([]byte(out3), &ex); err != nil || resps[3].Result.IsError {
+		t.Fatalf("both 导出失败: %s", out3)
+	}
+	want := []string{"exp/lab.mmd", "exp/lab-devices.csv", "exp/lab-links.csv"}
+	if len(ex.Files) != 3 {
+		t.Fatalf("应写 3 个文件: %s", out3)
+	}
+	for i, f := range want {
+		if ex.Files[i] != f {
+			t.Errorf("第 %d 个文件应为 %q，实际 %q", i+1, f, ex.Files[i])
+		}
+	}
+	mmd, err := os.ReadFile(filepath.Join(env.sb.Root(), "exp", "lab.mmd"))
+	if err != nil || !strings.Contains(string(mmd), "flowchart") {
+		t.Errorf("mermaid 文件内容不对: %v %q", err, mmd)
+	}
+	devCSV, err := os.ReadFile(filepath.Join(env.sb.Root(), "exp", "lab-devices.csv"))
+	if err != nil || !strings.Contains(string(devCSV), "R1") || !strings.Contains(string(devCSV), "设备名称") {
+		t.Errorf("设备表内容不对: %v %q", err, devCSV)
+	}
+	linkCSV, err := os.ReadFile(filepath.Join(env.sb.Root(), "exp", "lab-links.csv"))
+	if err != nil || !strings.Contains(string(linkCSV), "GE0/0/0") {
+		t.Errorf("连线表内容不对: %v %q", err, linkCSV)
+	}
+	out4 := toolText(t, resps, 4)
+	if !strings.Contains(out4, `"ifaces"`) || !strings.Contains(out4, `"slot": "slot17"`) || !strings.Contains(out4, `"count": 24`) {
+		t.Errorf("topo_models 应返回接口构成: %s", out4)
+	}
+}
+
+// 0.4.1：config_draft 默认纯文本 + structured:true 返回结构化确认行。
+func TestConfigDraftStructured(t *testing.T) {
+	env := newEnv(t, registry.New(""))
+	params := `{"sourceIface":"vlanif 100","regDomain":"gok1","security":{"name":"gok","passPhrase":"Example@123"},"ssid":{"name":"gok","ssid":"gok-student"},"vap":{"name":"gok","serviceVlan":101},"apGroup":{"name":"gok"},"aps":[{"id":0,"mac":"00E0-FCF0-4490","name":"ap1"}]}`
+	resps := runRPCEnv(t, env,
+		call(2, "config_draft", `{"kind":"wlan-ac","params":`+params+`}`),
+		call(3, "config_draft", `{"kind":"wlan-ac","structured":true,"params":`+params+`}`),
+		call(4, "config_draft", `{"kind":"vlan","structured":true,"params":{"id":10}}`),
+	)
+	out2 := toolText(t, resps, 2)
+	if !strings.HasPrefix(out2, "# WLAN 配置草案") || !strings.Contains(out2, "下发时必须给 device_push_config 传 answer_confirm=true") {
+		t.Fatalf("默认应返回纯文本并在末尾带强提示: %s", out2)
+	}
+	var st struct {
+		Kind         string   `json:"kind"`
+		Text         string   `json:"text"`
+		NeedsConfirm bool     `json:"needsConfirm"`
+		ConfirmLines []string `json:"confirmLines"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, resps, 3)), &st); err != nil {
+		t.Fatalf("structured 结果解析失败: %v (%s)", err, toolText(t, resps, 3))
+	}
+	if st.Kind != "wlan-ac" || !st.NeedsConfirm || len(st.ConfirmLines) != 2 || st.ConfirmLines[0] != "regulatory-domain-profile gok1" || st.ConfirmLines[1] != "ap-group gok" || !strings.Contains(st.Text, "security wpa-wpa2 psk pass-phrase Example@123 aes") {
+		t.Fatalf("structured 字段不对: %+v", st)
+	}
+	var st2 struct {
+		NeedsConfirm bool     `json:"needsConfirm"`
+		ConfirmLines []string `json:"confirmLines"`
+	}
+	if err := json.Unmarshal([]byte(toolText(t, resps, 4)), &st2); err != nil {
+		t.Fatalf("structured vlan 解析失败: %v", err)
+	}
+	if st2.NeedsConfirm || len(st2.ConfirmLines) != 0 {
+		t.Errorf("不含确认框的草案 needsConfirm 应为 false、confirmLines 为空数组: %+v", st2)
+	}
+	if !strings.Contains(toolText(t, resps, 4), `"confirmLines": []`) {
+		t.Errorf("confirmLines 应为 [] 而不是 null: %s", toolText(t, resps, 4))
 	}
 }

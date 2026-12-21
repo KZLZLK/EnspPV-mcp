@@ -1,3 +1,13 @@
+// 文件职责：.topo 文件的 XML 结构定义与编解码（Parse / Marshal）。
+//
+// 结构对应关系：
+//
+//	<topo version> → <devices><dev id name poe model settings system_mac com_port bootmode cx cy ...>
+//	                   → <slot number isMainBoard><interface sztype interfacename count>
+//	                → <lines><line srcDeviceID destDeviceID><interfacePair srcIndex tarIndex .../>
+//
+// 未知属性统一保存在 Extra 里原样写回，保证"解析→写回→再解析"往返不丢信息
+// （回归测试 TestExamplesRoundTrip 会用 40 个官方示例拓扑验证这一点）。
 package topo
 
 import (

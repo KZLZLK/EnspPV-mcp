@@ -6,6 +6,15 @@
 //   - 读 %USERPROFILE%\.VirtualBox\VirtualBox.xml，取已注册的设备镜像
 //   - 枚举进程名判断 eNSP 是否在运行；一条 CPUID 指令判断是否有虚拟机监控程序在运行
 //   - 向 127.0.0.1 的 console 端口发起 TCP 连接探测
+//
+// 文件职责：本机 eNSP 运行环境体检（全部只读，不执行外部程序、不写文件）。
+//
+// 检查项（对应 Report.Checks）：eNSP 安装与版本、VirtualBox 版本是否配套 5.2 系列、
+// 设备镜像是否已注册、Hyper-V/内核隔离冲突、eNSP 是否在运行、console 端口 2000-2210 监听情况。
+// 每条结论带 status（ok/warn/fail/info）、title（结论）、fix（用户该怎么做）；
+// Note 给出"最该先处理的一条"，Hint 供 device_scan 扫不到设备时直接附在结果里。
+//
+// 平台相关采集（注册表/进程/VirtualBox 配置）在 sys_windows.go；非 Windows 平台用 sys_other.go 的桩。
 package envcheck
 
 import (

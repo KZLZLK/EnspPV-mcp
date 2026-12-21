@@ -3,6 +3,13 @@
 // 传输层按 MCP stdio 规范：每行一个 JSON-RPC 2.0 消息（ndjson）。
 // 只实现 initialize / notifications/* / ping / tools/list / tools/call，
 // 不依赖任何第三方库。
+// 文件职责：极简 MCP（Model Context Protocol）stdio 服务器实现（零第三方依赖）。
+//
+// 协议要点：
+//   - 传输层：每行一个 JSON-RPC 2.0 消息（ndjson），stdin 读请求、stdout 写应答；
+//   - 支持的方法：initialize / notifications/* / ping / tools/list / tools/call；
+//   - 通知（无 id）不应答；未知方法返回 -32601，未知工具/参数非法返回 -32602，
+//     工具内部 panic 会被捕获并返回 -32603，不允许拖死整个服务器。
 package mcp
 
 import (

@@ -1,5 +1,10 @@
 //go:build windows && amd64
 
+// 文件职责：envcheck 的 Windows 平台采集实现（全部只读查询）。
+//
+// 采集内容：eNSP/VirtualBox 安装目录与版本（卸载注册表项）、VirtualBox 已注册设备镜像列表
+// （读 %USERPROFILE%\.VirtualBox\VirtualBox.xml）、eNSP 是否在运行（进程枚举，受限环境三态处理）、
+// 是否存在虚拟机监控程序冲突（执行 CPUID 指令判断）。
 package envcheck
 
 import (

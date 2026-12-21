@@ -55,6 +55,33 @@ func TestRunConnectError(t *testing.T) {
 	}
 }
 
+func TestAnswerConfirmAndLines(t *testing.T) {
+	d := vrp.NewMockServer(vrp.MockConfig{Name: "AC1"})
+	defer d.Close()
+	res := Run([]Job{{
+		Name: "AC1", Port: d.Port(),
+		Config:        []string{"confirm-cmd", "sysname AC1"},
+		AnswerConfirm: true,
+	}}, 1)
+	if len(res) != 1 || !res[0].OK || res[0].Applied != 2 || res[0].Confirmed != 1 {
+		t.Fatalf("开启 AnswerConfirm 后应成功并统计确认次数: %+v", res)
+	}
+	if len(res[0].Lines) != 2 || !res[0].Lines[0].Confirmed || res[0].Lines[1].Command != "sysname AC1" {
+		t.Errorf("Lines 应只包含实际执行过的行: %+v", res[0].Lines)
+	}
+	if d.Confirms() != 1 {
+		t.Errorf("设备应收到 1 次 y，实际 %d", d.Confirms())
+	}
+
+	// 认证设备：通过 Job 的凭据连接
+	auth := vrp.NewMockServer(vrp.MockConfig{Name: "SW1", User: "admin", Pass: "huawei@123"})
+	defer auth.Close()
+	res2 := Run([]Job{{Name: "SW1", Port: auth.Port(), Username: "admin", Password: "huawei@123", Config: []string{"sysname SW1"}}}, 1)
+	if len(res2) != 1 || !res2[0].OK {
+		t.Fatalf("带凭据的批量下发应成功: %+v", res2)
+	}
+}
+
 func TestConcurrencyDefault(t *testing.T) {
 	if got := len(Run(nil, 0)); got != 0 {
 		t.Errorf("空任务应返回空结果，实际 %d", got)

@@ -1,11 +1,24 @@
 // Package verify 按规则判定实验是否真的做对了：逐条检查设备回显，给出 PASS / FAIL。
+// 文件职责：规则式实验验收引擎。
+//
+// 一条 Check = 目标设备 + 命令 + 期望（Expect）。本包只负责"拿到回显后怎么判"，
+// 真正连设备执行命令由调用方注入的 Executor 完成（便于单测用假执行器）。
+//
+// 判定规则：
+//   - Contains / NotContains / Regex / NotRegex / MinCount 同时生效（AND）；
+//   - Reachable：nil 不检查；true 要求能连上并执行成功；false 要求连不上（目标不存在不算不可达）；
+//   - 正则写错、连接失败都会判 FAIL 并在 Detail 里写明原因。
 package verify
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 )
+
+// ErrUnknownTarget 表示目标设备不存在/未注册。它不算"设备不可达"，不能被 reachable:false 判成通过。
+var ErrUnknownTarget = errors.New("目标设备不存在")
 
 // Executor 在目标设备上执行一条命令并返回回显；command 为空表示只要求能连上。
 type Executor func(target, command string) (string, error)
@@ -24,7 +37,8 @@ type Expect struct {
 	Regex       string    `json:"regex,omitempty"`
 	NotRegex    string    `json:"notRegex,omitempty"`
 	MinCount    *MinCount `json:"minCount,omitempty"`
-	Reachable   bool      `json:"reachable,omitempty"`
+	// Reachable：nil = 不检查；true = 必须能连上并执行成功；false = 必须连不上（连上判失败）。
+	Reachable *bool `json:"reachable,omitempty"`
 }
 
 // MinCount 要求某个模式至少出现 AtLeast 次。
@@ -54,7 +68,20 @@ func runOne(ex Executor, c Check) Result {
 	r := Result{Check: c}
 	text, err := ex(c.Target, c.Command)
 	if err != nil {
+		if errors.Is(err, ErrUnknownTarget) {
+			r.Detail = "目标设备不存在：" + err.Error()
+			return r
+		}
+		if c.Expect.Reachable != nil && !*c.Expect.Reachable {
+			r.Pass = true
+			r.Detail = "设备不可达（符合期望）"
+			return r
+		}
 		r.Detail = "连接或执行失败：" + err.Error()
+		return r
+	}
+	if c.Expect.Reachable != nil && !*c.Expect.Reachable {
+		r.Detail = "设备可达，但期望不可达"
 		return r
 	}
 	r.Output = truncate(text, 300)

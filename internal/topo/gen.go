@@ -1,3 +1,11 @@
+// 文件职责：按 Spec 生成 .topo 拓扑结构（设备 + 连线）。
+//
+// 生成规则（对应 eNSP 1.3.00 的文件格式）：
+//   - 设备：自动分配 UUID、按顺序分配 console 端口（只有 Console==1 的型号占端口）、
+//     按设备名稳定生成 system_mac（路由器 00-E0-FC 开头、终端 54-89-98 开头）；
+//   - 型号属性：从型号表 Attrs 解析 poe/bootmode，Settings 里的样例终端 MAC 换成实际生成的 MAC，
+//     AP 的 apMac/apSN 也按设备名重新生成唯一值，避免多台同型号重复；
+//   - 布局：未指定坐标时按网格排列；连线序号换算成接口名由 names.go 负责。
 package topo
 
 import (
@@ -68,8 +76,8 @@ func Generate(spec Spec) (*Topo, error) {
 		if len(slots) == 0 {
 			slots = mi.Slots
 		}
-		if len(slots) == 0 || ifaceCountIn(slots) == 0 {
-			return nil, fmt.Errorf("型号 %s 没有接口信息，请在 devices 里用 slots 指定（参考 topo_models 的输出）", sd.Model)
+		if len(slots) == 0 {
+			return nil, fmt.Errorf("型号 %s 没有槽位信息，请在 devices 里用 slots 指定（参考 topo_models 的输出）", sd.Model)
 		}
 		slotsOf[name] = slots
 		x, y := sd.X, sd.Y
@@ -82,14 +90,25 @@ func Generate(spec Spec) (*Topo, error) {
 		if settings != "" && mac != "" {
 			settings = replaceSimpcMAC(settings, mac)
 		}
+		// AP 的样例 settings 带着官方样本的 MAC/SN，同型号生成多台会撞车：按设备名重新生成唯一值。
+		settings = replaceSettingToken(settings, "-apMac ", genMAC(name, false))
+		settings = replaceSettingToken(settings, "-apSN ", genAPSN(name))
+		poe := attrValue(mi.Attrs, "poe")
+		if poe == "" {
+			poe = "0"
+		}
+		bootMode := attrValue(mi.Attrs, "bootmode")
+		if bootMode == "" {
+			bootMode = "1"
+		}
 		dev := Device{
 			ID:       newUUID(),
 			Name:     name,
 			Model:    sd.Model,
-			POE:      "0",
+			POE:      poe,
 			Settings: settings,
 			SysMAC:   mac,
-			BootMode: "1",
+			BootMode: bootMode,
 			X:        x,
 			Y:        y,
 			EditLeft: int(x) + 27,
@@ -191,6 +210,50 @@ func replaceSimpcMAC(settings, mac string) string {
 		settings = settings[:start] + repl + settings[end:]
 	}
 	return settings
+}
+
+// attrValue 从型号 Attrs（形如 poe="0" model="AP6050" bootmode="0"）里取一个属性的值。
+func attrValue(attrs, key string) string {
+	prefix := key + `="`
+	idx := strings.Index(attrs, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := attrs[idx+len(prefix):]
+	end := strings.IndexByte(rest, '"')
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+// genAPSN 由设备名稳定生成 20 位十六进制序列号（替换样例 AP 的 apSN，避免多台同型号重复）。
+func genAPSN(name string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("apsn:" + name))
+	return fmt.Sprintf("210235A0%012X", h.Sum64()&0xFFFFFFFFFFFF)
+}
+
+// replaceSettingToken 把 settings 里 "-key value" 的 value 换成 newVal（保留原大小写风格）。
+func replaceSettingToken(settings, key, newVal string) string {
+	if newVal == "" {
+		return settings
+	}
+	idx := strings.Index(settings, key)
+	if idx < 0 {
+		return settings
+	}
+	start := idx + len(key)
+	end := start
+	for end < len(settings) && settings[end] != ' ' {
+		end++
+	}
+	old := settings[start:end]
+	repl := newVal
+	if old != "" && old == strings.ToLower(old) && strings.ToLower(old) != strings.ToUpper(old) {
+		repl = strings.ToLower(newVal)
+	}
+	return settings[:start] + repl + settings[end:]
 }
 
 // defaultPairAttrs 给出连线端点的几何属性（eNSP 打开后会按实际位置重算，这里给合理初值）。

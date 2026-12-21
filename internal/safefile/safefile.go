@@ -4,6 +4,15 @@
 //   - 相对路径按工作目录解析；绝对路径必须落在工作目录内
 //   - 拒绝 .. 逃逸（先规范化再判断前缀，避免 "a/../../b" 之类绕过）
 //   - 写文件默认不覆盖，调用方必须显式要求才能覆盖
+//
+// 文件职责：路径沙箱 —— 把拓扑文件的读写限制在 --workdir 工作目录内。
+//
+// 两层防线（Resolve 里依次执行）：
+//  1. 词法检查：相对路径按 root 解析，Clean 后判断是否逃出 root（拦截 ../ 等）；
+//  2. 真实路径检查：对目标（不存在时取最近存在的祖先）调用 EvalSymlinks，
+//     再判断真实路径是否仍在 root 内（拦截指向工作目录外的符号链接/junction）。
+//
+// 写文件默认不覆盖，调用方必须显式传 overwrite=true 才能覆盖已有文件。
 package safefile
 
 import (
@@ -35,6 +44,10 @@ func New(root string) (*Sandbox, error) {
 	if err := os.MkdirAll(abs, 0o755); err != nil {
 		return nil, fmt.Errorf("无法创建工作目录 %s: %w", abs, err)
 	}
+	// 根目录本身也取真实路径：否则根目录里有链接时前缀比较会失真。
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
 	return &Sandbox{root: abs}, nil
 }
 
@@ -62,7 +75,37 @@ func (s *Sandbox) Resolve(p string) (string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("%w：%s（工作目录：%s）", ErrOutside, p, s.root)
 	}
+	// 词法检查通过后，再按真实路径检查一遍：工作目录内的符号链接 / junction 可能指向外面。
+	// 注意：检查与真正读写之间仍有极短的 TOCTOU 窗口，单机本机工具场景可接受。
+	if err := s.checkRealPath(abs); err != nil {
+		return "", err
+	}
 	return abs, nil
+}
+
+// checkRealPath 找到目标（不存在时取最近存在的祖先）的真实路径，确认仍在工作目录内。
+// 链接指向工作目录外、或链接无法解析（悬空链接）都按越界处理。
+func (s *Sandbox) checkRealPath(abs string) error {
+	probe := abs
+	for {
+		if _, err := os.Lstat(probe); err == nil {
+			break
+		}
+		parent := filepath.Dir(probe)
+		if parent == probe {
+			return nil
+		}
+		probe = parent
+	}
+	real, err := filepath.EvalSymlinks(probe)
+	if err != nil {
+		return fmt.Errorf("%w：无法解析真实路径 %s（%v）", ErrOutside, probe, err)
+	}
+	rel, err := filepath.Rel(s.root, real)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w：%s 经链接指向工作目录外", ErrOutside, abs)
+	}
+	return nil
 }
 
 // ReadFile 读取工作目录内的文件。

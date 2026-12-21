@@ -435,3 +435,239 @@ func TestLongCommandEchoWrapped(t *testing.T) {
 		}
 	}
 }
+
+// ---------- 确认框自动应答（answer_confirm） ----------
+
+func TestPushConfigAllowConfirm(t *testing.T) {
+	m := newMock(t, "AC1", "", "")
+
+	// 默认不代答：遇到 [Y/N] 立即中止
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	results, stopped := s.PushConfig([]string{"confirm-cmd", "sysname X"}, true)
+	s.Close()
+	if !stopped || len(results) != 1 || results[0].Err == "" || results[0].Confirmed {
+		t.Fatalf("默认不应代答确认框: stopped=%v results=%+v", stopped, results)
+	}
+	if m.Confirms() != 0 {
+		t.Errorf("默认不应答 y，实际应答 %d 次", m.Confirms())
+	}
+
+	// 打开 AllowConfirm：自动答 y，后续行继续执行
+	s2, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("重连失败: %v", err)
+	}
+	defer s2.Close()
+	results, stopped = s2.PushConfigOpts([]string{"confirm-cmd", "sysname AC-NEW"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if stopped || len(results) != 2 {
+		t.Fatalf("允许代答后应继续执行: stopped=%v results=%+v", stopped, results)
+	}
+	if !results[0].Confirmed || !strings.Contains(results[0].ConfirmPrompt, "Continue?[Y/N]") {
+		t.Errorf("第 1 行应标记已应答确认框: %+v", results[0])
+	}
+	if !strings.Contains(results[0].Output, "Warning: Modifying the country code") {
+		t.Errorf("回显应保留确认框原文: %q", results[0].Output)
+	}
+	if results[1].IsError || results[1].Err != "" {
+		t.Errorf("确认后的后续命令应正常执行: %+v", results[1])
+	}
+	if m.Confirms() != 1 {
+		t.Errorf("mock 应收到 1 次 y，实际 %d", m.Confirms())
+	}
+}
+
+func TestConfirmTwiceAndLimit(t *testing.T) {
+	m := newMock(t, "AC1", "", "")
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	defer s.Close()
+	results, stopped := s.PushConfigOpts([]string{"confirm-twice"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if stopped || len(results) != 1 || results[0].Err != "" || !results[0].Confirmed {
+		t.Fatalf("连续两次确认应都能自动应答: stopped=%v results=%+v", stopped, results)
+	}
+	if m.Confirms() != 2 {
+		t.Errorf("应应答 2 次，实际 %d", m.Confirms())
+	}
+	if !strings.Contains(results[0].Output, "confirmed twice") {
+		t.Errorf("回显缺少确认后的输出: %q", results[0].Output)
+	}
+
+	// 超过上限（每条命令最多 3 次）：停止并报告确认框
+	s2, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("重连失败: %v", err)
+	}
+	defer s2.Close()
+	before := m.Confirms()
+	results, stopped = s2.PushConfigOpts([]string{"confirm-many"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if !stopped || len(results) != 1 || results[0].Err == "" {
+		t.Fatalf("连续 5 次确认应在第 4 次中止: stopped=%v results=%+v", stopped, results)
+	}
+	if got := m.Confirms() - before; got != 3 {
+		t.Errorf("最多自动应答 3 次，实际 %d 次", got)
+	}
+}
+
+func TestConfirmSkipsThreeChoice(t *testing.T) {
+	m := newMock(t, "AC1", "", "")
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	defer s.Close()
+	results, stopped := s.PushConfigOpts([]string{"confirm-ync"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if !stopped || len(results) != 1 || results[0].Err == "" {
+		t.Fatalf("[Y/N/C] 三选一不应代答: stopped=%v results=%+v", stopped, results)
+	}
+	if m.Confirms() != 0 {
+		t.Errorf("三选一不应答 y，实际应答 %d 次", m.Confirms())
+	}
+}
+
+func TestConfirmThenPaging(t *testing.T) {
+	m := newMockCfg(t, MockConfig{Name: "AR1", Silent: true, Console: true})
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 8 * time.Second})
+	if err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	defer s.Close()
+	results, stopped := s.PushConfigOpts([]string{"confirm-long"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if stopped || len(results) != 1 || results[0].Err != "" || !results[0].Confirmed {
+		t.Fatalf("确认后应能继续翻页读完: stopped=%v results=%+v", stopped, results)
+	}
+	out := results[0].Output
+	if !strings.Contains(out, "line 1") || !strings.Contains(out, "line 60") {
+		t.Errorf("确认后应读回完整 60 行输出: %q", out)
+	}
+	if strings.Contains(out, "More") || strings.Contains(out, "\x1b") {
+		t.Errorf("分页痕迹没有清干净: %q", out)
+	}
+}
+
+// ---------- 0.4.1：保存重试 / 视图处理 / 分页残留 ----------
+
+func TestSaveWithRetryFromSystemView(t *testing.T) {
+	m := newMock(t, "R1", "", "")
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// 模拟控制台上次停在系统视图（视图跨连接保留）
+	if _, err := s.Exec("system-view"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(s.Prompt(), "[") {
+		t.Fatalf("应处于系统视图，实际提示符 %q", s.Prompt())
+	}
+	so := s.SaveWithRetry(3, 10*time.Millisecond)
+	if !so.Saved || !so.Verified || so.RetryCount != 0 || so.LastError != "" {
+		t.Fatalf("系统视图下应先 return 再保存成功并确认到 vrpcfg.zip: %+v", so)
+	}
+	if !m.Saved() || s.Prompt() != "<R1>" {
+		t.Errorf("保存后应回到用户视图且设备已保存: prompt=%q saved=%v", s.Prompt(), m.Saved())
+	}
+}
+
+func TestSaveWithRetryBusy(t *testing.T) {
+	m := newMockCfg(t, MockConfig{Name: "AC1", SaveBusyTimes: 2})
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	so := s.SaveWithRetry(3, 10*time.Millisecond)
+	if !so.Saved || !so.Verified || so.Busy || so.RetryCount != 2 {
+		t.Fatalf("前两次 busy 后第 3 次应成功且 retryCount=2: %+v", so)
+	}
+
+	// 一直 busy：重试 3 次后返回 busy 状态与最后错误
+	m2 := newMockCfg(t, MockConfig{Name: "AC2", SaveBusyTimes: 5})
+	s2, err := Connect(Options{Port: m2.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	so2 := s2.SaveWithRetry(3, 5*time.Millisecond)
+	if so2.Saved || !so2.Busy || so2.RetryCount != 2 || !strings.Contains(so2.LastError, "System is busy") {
+		t.Fatalf("持续 busy 应返回 busy/retryCount=2/lastError: %+v", so2)
+	}
+	if m2.Saved() {
+		t.Error("持续 busy 时不应真正保存")
+	}
+}
+
+// AC6605 的保存确认文字是 (y/n)[n]，没有 Are you sure 前缀。
+func TestSaveACConfirmStyle(t *testing.T) {
+	m := newMockCfg(t, MockConfig{Name: "AC1", ACSave: true})
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	so := s.SaveWithRetry(1, 0)
+	if !so.Saved || !m.Saved() {
+		t.Fatalf("(y/n)[n] 确认框应被应答并保存成功: %+v", so)
+	}
+}
+
+// 上次长输出停在 ---- More ----：新连接登录时应自动发 q 清理并拿到提示符。
+func TestLoginCleansResidualMore(t *testing.T) {
+	m := newMockCfg(t, MockConfig{Name: "SW1", StuckAtMore: true})
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("残留 More 时应自动清理并登录成功: %v", err)
+	}
+	defer s.Close()
+	notes := strings.Join(s.Notes(), "|")
+	if !strings.Contains(notes, "More") {
+		t.Errorf("应在 notes 里说明清理了 More 分页: %v", s.Notes())
+	}
+	if out, err := s.Exec("display version"); err != nil || !strings.Contains(out, "Version 5.160") {
+		t.Fatalf("清理后应能正常执行命令: %v %q", err, out)
+	}
+}
+
+// 视图跨连接保留：停在系统视图/子视图时，PushConfig 应先 return 再 system-view。
+func TestPushConfigFromSystemView(t *testing.T) {
+	m := newMock(t, "R1", "", "")
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Exec("interface GigabitEthernet0/0/1"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(s.Prompt(), "[") {
+		t.Fatalf("应处于子视图，实际 %q", s.Prompt())
+	}
+	results, stopped := s.PushConfig([]string{"sysname NEW"}, true)
+	if stopped || len(results) != 1 || results[0].IsError || results[0].Err != "" {
+		t.Fatalf("从子视图下发时应先回到用户视图再进系统视图: stopped=%v results=%+v", stopped, results)
+	}
+	if s.Prompt() != "<NEW>" {
+		t.Errorf("下发结束应回到用户视图，实际提示符 %q", s.Prompt())
+	}
+}
+
+func TestConfirmThreeChoiceMessage(t *testing.T) {
+	m := newMock(t, "AC1", "", "")
+	s, err := Connect(Options{Port: m.Port(), ReadTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	results, stopped := s.PushConfigOpts([]string{"confirm-ync"}, PushOptions{StopOnError: true, AllowConfirm: true})
+	if !stopped || len(results) != 1 || results[0].Err == "" {
+		t.Fatalf("[Y/N/C] 应停止并报错: %+v", results)
+	}
+	if !strings.Contains(results[0].Err, "三选一") || !strings.Contains(results[0].Err, "人工处理") {
+		t.Errorf("三选一确认框的错误信息应明确说明无法代答、请人工处理: %q", results[0].Err)
+	}
+}

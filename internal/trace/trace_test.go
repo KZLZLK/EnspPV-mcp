@@ -54,6 +54,47 @@ func TestRotation(t *testing.T) {
 	}
 }
 
+func TestRedactAndSummarizeByPort(t *testing.T) {
+	cases := map[string]string{
+		"security wpa-wpa2 psk pass-phrase Example@123 aes": "security wpa-wpa2 psk pass-phrase ****** aes",
+		"local-user admin password simple admin":            "local-user admin password ******",
+		"set authentication password cipher abc123":         "set authentication password ******",
+		"snmp-agent community read public":                  "snmp-agent community ******",
+		"sysname R1":                                        "sysname R1",
+		"ip address 10.1.1.1 255.255.255.0":                 "ip address 10.1.1.1 255.255.255.0",
+	}
+	for in, want := range cases {
+		if got := Redact(in); got != want {
+			t.Errorf("Redact(%q) = %q，应为 %q", in, got, want)
+		}
+	}
+
+	dir := t.TempDir()
+	r, err := Open(filepath.Join(dir, "c.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Log(Entry{Device: "AC1", Port: 2000, Command: "security wpa-wpa2 psk pass-phrase Example@123 aes", Confirmed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Log(Entry{Device: "2000", Port: 2000, Command: "sysname AC1"}); err != nil {
+		t.Fatal(err)
+	}
+	all, _ := r.Recent(10)
+	if len(all) != 2 || all[0].Command != "security wpa-wpa2 psk pass-phrase ****** aes" || !all[0].Confirmed {
+		t.Errorf("留痕应脱敏并保留 confirmed: %+v", all)
+	}
+	stats := Summarize(all)
+	if len(stats) != 1 || stats[0].Port != 2000 || stats[0].Device != "AC1" || stats[0].Total != 2 {
+		t.Errorf("同端口不同写法应合并为一条且优先用设备名: %+v", stats)
+	}
+	// 端口为 0 时按设备名分组
+	stats2 := Summarize([]Entry{{Device: "X", Command: "a"}, {Device: "Y", Command: "b"}, {Device: "X", Command: "c"}})
+	if len(stats2) != 2 || stats2[0].Total != 2 || stats2[1].Total != 1 {
+		t.Errorf("无端口记录应按设备名分组: %+v", stats2)
+	}
+}
+
 func TestOpenMissingDir(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sub", "deep", "c.jsonl")

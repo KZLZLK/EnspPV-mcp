@@ -44,10 +44,12 @@ function run(cmd, args, opts = {}) {
   return { code: r.status, out: (r.stdout ?? '') + (r.stderr ?? '') };
 }
 
-step('gofmt（应无输出）', () => {
-  const r = run(GO, ['fmt', './...']);
+step('gofmt -l（应无输出）', () => {
+  // 用 gofmt -l 只检查不改写文件（go fmt 会直接改源码）
+  const gofmt = path.join(path.dirname(GO), process.platform === 'win32' ? 'gofmt.exe' : 'gofmt');
+  const r = run(gofmt, ['-l', '.']);
   const files = r.out.trim();
-  return { ok: files === '', detail: files };
+  return { ok: r.code === 0 && files === '', detail: files || (r.code !== 0 ? `exit ${r.code}` : '') };
 });
 
 step('go vet', () => {

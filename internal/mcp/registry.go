@@ -1,3 +1,7 @@
+// 文件职责：MCP 工具注册表 —— 保存全部 Tool 描述，供 tools/list 与 tools/call 查找。
+//
+// 线程安全：读写都用 sync.RWMutex 保护；List 返回 Tool 的值拷贝（Handler 不参与 JSON 序列化）；
+// Register 时若 InputSchema 为空会自动补一个空 object schema，避免客户端校验失败。
 package mcp
 
 import "sync"
